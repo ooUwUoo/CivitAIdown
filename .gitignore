@@ -41,6 +41,7 @@ venv.bak/
 *.spec.bak
 build/
 dist/
+release/
 
 # Testing
 .pytest_cache/
