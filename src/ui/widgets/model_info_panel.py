@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -41,6 +42,8 @@ from src.core.logger import get_logger
 from src.core.paths import build_model_file_name, get_model_package_dir
 from src.download.models import DownloadTaskInfo
 from src.ui.widgets.copyable_label import CopyableLabel
+from src.workers.thumbnail_worker import ThumbnailWorker
+from src.workers.worker_manager import WorkerManager
 
 if TYPE_CHECKING:
     from src.download.manager import DownloadManager
@@ -56,6 +59,7 @@ class ModelInfoPanel(QWidget):
     """模型信息面板。"""
 
     download_requested = Signal(list)
+    refresh_requested = Signal()
 
     def __init__(
         self,
@@ -70,6 +74,11 @@ class ModelInfoPanel(QWidget):
         self._model_repository = model_repository
         self._model_info: ModelInfo | None = None
         self._selected_version: VersionInfo | None = None
+        self._source_url: str | None = None
+        self._is_refreshing = False
+        # 缩略图异步加载状态：当前 Worker 与已加载的 (model_id, url)
+        self._thumbnail_worker: ThumbnailWorker | None = None
+        self._thumbnail_key: tuple[int, str] | None = None
 
         from src.ui.widgets.file_list_widget import FileListWidget
 
@@ -156,6 +165,11 @@ class ModelInfoPanel(QWidget):
         version_layout = QHBoxLayout()
         version_label = QLabel(self.tr("版本:"))
         version_label.setStyleSheet("QLabel { font-weight: bold; }")
+        # 避免被下拉框/刷新按钮挤压导致「版本：」被截断
+        version_label.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        version_label.setMinimumWidth(version_label.sizeHint().width())
         version_layout.addWidget(version_label)
 
         self._version_combo = QComboBox()
@@ -171,7 +185,40 @@ class ModelInfoPanel(QWidget):
                 border-left: 1px solid #45475a;
             }
         """)
-        version_layout.addWidget(self._version_combo)
+        version_layout.addWidget(self._version_combo, 1)
+
+        self._refresh_button = QPushButton(self.tr("刷新"))
+        self._refresh_button.setToolTip(
+            self.tr("从 CivitAI 重新获取该模型的最新版本与文件")
+        )
+        self._refresh_button.setEnabled(False)
+        self._refresh_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
+        # 固定为「刷新中...」所需宽度，避免两种文案切换时按钮宽度跳动
+        self._refresh_button.setFixedWidth(
+            self._refresh_button.fontMetrics().horizontalAdvance(
+                self.tr("刷新中...")
+            )
+            + 28
+        )
+        self._refresh_button.setStyleSheet("""
+            QPushButton {
+                background-color: #45475a;
+                color: #cdd6f4;
+                border: none;
+                border-radius: 6px;
+                padding: 4px 12px;
+            }
+            QPushButton:hover {
+                background-color: #585b70;
+            }
+            QPushButton:disabled {
+                background-color: #313244;
+                color: #6c7086;
+            }
+        """)
+        version_layout.addWidget(self._refresh_button)
         files_layout.addLayout(version_layout)
 
         files_layout.addWidget(self._file_list)
@@ -325,6 +372,7 @@ class ModelInfoPanel(QWidget):
         self._download_button.clicked.connect(self._on_download)
         self._download_direct_button.clicked.connect(self._on_download_direct)
         self._browse_dir_btn.clicked.connect(self._on_browse_dir)
+        self._refresh_button.clicked.connect(self._on_refresh_clicked)
         self._use_default_dir_check.toggled.connect(self._on_use_default_dir_toggled)
         # 保存目录变化后，本地已下载标注需要按新目录重新计算
         self._download_dir_edit.textChanged.connect(self._on_download_dir_changed)
@@ -695,6 +743,50 @@ class ModelInfoPanel(QWidget):
     def _on_download_dir_changed(self, _text: str) -> None:
         self.refresh_download_status()
 
+    # ------------------------------------------------------------
+    # 刷新（从 CivitAI 重新拉取）
+    # ------------------------------------------------------------
+
+    @property
+    def model_info(self) -> ModelInfo | None:
+        """当前面板承载的模型信息。"""
+        return self._model_info
+
+    @property
+    def source_url(self) -> str | None:
+        """该面板对应的模型页面地址。"""
+        return self._source_url
+
+    @property
+    def model_id(self) -> int | None:
+        """该面板对应的 CivitAI 模型 ID。"""
+        return self._model_info.id if self._model_info is not None else None
+
+    @property
+    def current_version_id(self) -> int | None:
+        """当前选中的版本 ID（用于刷新后恢复选择）。"""
+        return (
+            self._selected_version.id
+            if self._selected_version is not None
+            else None
+        )
+
+    def set_refreshing(self, refreshing: bool) -> None:
+        """切换刷新中状态：禁用刷新按钮并更新文字。"""
+        self._is_refreshing = refreshing
+        self._refresh_button.setText(
+            self.tr("刷新中...") if refreshing else self.tr("刷新")
+        )
+        self._refresh_button.setEnabled(
+            not refreshing and self._model_info is not None
+        )
+
+    def _on_refresh_clicked(self) -> None:
+        """刷新按钮点击：交给主窗口发起请求。"""
+        if self._is_refreshing:
+            return
+        self.refresh_requested.emit()
+
     def _show_already_exists(self, file_names: list[str]) -> None:
         """提示用户文件已存在、已跳过下载。"""
         from PySide6.QtWidgets import QMessageBox
@@ -715,7 +807,10 @@ class ModelInfoPanel(QWidget):
             model_info: 模型信息
             model_url: 模型在 CivitAI 上的页面地址，显示在预览图下方
         """
+        previous_version_id = self.current_version_id
         self._model_info = model_info
+        self._source_url = model_url
+        self._refresh_button.setEnabled(not self._is_refreshing)
 
         if self._use_default_dir_check.isChecked() and self._config_manager:
             default_dir = self._config_manager.load().downloads_dir
@@ -745,53 +840,103 @@ class ModelInfoPanel(QWidget):
 
         self._load_thumbnail(model_info)
 
+        # 刷新时尽量保持用户原先选择的版本；该版本被作者删除时回退到第一个。
+        self._version_combo.blockSignals(True)
         self._version_combo.clear()
         if model_info.versions:
             for version in model_info.versions:
                 self._version_combo.addItem(version.name)
-            # 单版本模型自动选中第一个版本；多版本模型默认也选中第一个版本
-            self._selected_version = model_info.versions[0]
-            self._file_list.set_version(
-                self._selected_version, self._is_file_downloaded
-            )
-            self._auto_select_files()
-            self._update_trigger_words()
-            self._update_version_description()
+
+            target_index = 0
+            if previous_version_id is not None:
+                for index, version in enumerate(model_info.versions):
+                    if version.id == previous_version_id:
+                        target_index = index
+                        break
+            self._version_combo.setCurrentIndex(target_index)
+            self._version_combo.blockSignals(False)
+            self._on_version_changed(target_index)
         else:
+            self._version_combo.blockSignals(False)
             self._selected_version = None
             self._file_list.clear_selection()
             self._trigger_words_label.setText("-")
             self._update_version_description()
         self._update_download_button_state()
+        self._refresh_button.setEnabled(not self._is_refreshing)
 
     def _load_thumbnail(self, model_info: ModelInfo) -> None:
-        """加载缩略图。"""
+        """异步加载缩略图。
+
+        刷新时若首图 URL 未变化且已有预览图则跳过请求；网络与图片处理
+        全部在 ThumbnailWorker 中完成，QPixmap 仅在主线程创建。
+        """
         first_image_url = None
         if model_info.versions and model_info.versions[0].images:
             first_image_url = model_info.versions[0].images[0].url
 
-        if first_image_url:
-            try:
-                import httpx
+        if not first_image_url:
+            self._cancel_thumbnail_worker()
+            self._thumbnail_key = None
+            self._show_no_thumbnail()
+            return
 
-                response = httpx.get(first_image_url, timeout=10.0, follow_redirects=True)
-                response.raise_for_status()
+        key = (model_info.id, first_image_url)
+        if key == self._thumbnail_key:
+            pixmap = self._thumbnail_label.pixmap()
+            if pixmap is not None and not pixmap.isNull():
+                return
+            if self._thumbnail_worker is not None:
+                return  # 同一 URL 的请求仍在进行中
 
-                pixmap = QPixmap()
-                pixmap.loadFromData(response.content)
-                if not pixmap.isNull():
-                    pixmap = pixmap.scaled(
-                        200, 200,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    self._thumbnail_label.setPixmap(pixmap)
-                    return
-            except Exception as e:
-                _logger.warning("加载缩略图失败: %s", e)
+        self._thumbnail_key = key
+        self._cancel_thumbnail_worker()
 
-        self._thumbnail_label.setText(self.tr("无预览图"))
+        pixmap = self._thumbnail_label.pixmap()
+        if pixmap is None or pixmap.isNull():
+            self._thumbnail_label.setText(self.tr("加载中..."))
+
+        worker = ThumbnailWorker(model_info.id, 0, first_image_url)
+        worker.finished.connect(self._on_thumbnail_finished)
+        self._thumbnail_worker = worker
+        WorkerManager.instance().submit(worker)
+
+    def _cancel_thumbnail_worker(self) -> None:
+        """取消仍在进行中的缩略图请求。"""
+        worker = self._thumbnail_worker
+        if worker is not None:
+            worker.cancel()
+            self._thumbnail_worker = None
+
+    def _on_thumbnail_finished(self, data: object) -> None:
+        """缩略图 Worker 完成回调（主线程执行）。"""
+        sender = self.sender()
+        if sender is not self._thumbnail_worker:
+            return  # 过期结果，丢弃
+        self._thumbnail_worker = None
+
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            self._show_no_thumbnail()
+            return
+
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(bytes(data)):
+            self._show_no_thumbnail()
+            return
+
+        pixmap = pixmap.scaled(
+            200,
+            200,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._thumbnail_label.setText("")
+        self._thumbnail_label.setPixmap(pixmap)
+
+    def _show_no_thumbnail(self) -> None:
+        """显示无预览图占位。"""
         self._thumbnail_label.setPixmap(QPixmap())
+        self._thumbnail_label.setText(self.tr("无预览图"))
 
     def _update_trigger_words(self) -> None:
         """更新 Trigger Words 显示。"""

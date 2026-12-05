@@ -16,9 +16,10 @@ import sys
 import webbrowser
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.logger import get_logger
+from src.core.paths import get_app_data_dir
 from src.services.download_task_repository import DownloadTaskStatus
 
 if TYPE_CHECKING:
@@ -44,6 +46,13 @@ __all__ = ["DownloadList"]
 _logger = get_logger(__name__)
 
 _POLL_INTERVAL_MS = 500
+# 用户拖动列宽后延迟落盘，避免拖拽过程中频繁写设置
+_HEADER_SAVE_DEBOUNCE_MS = 400
+_HEADER_STATE_KEY = "download_list/header_state"
+_FILE_COLUMN_DEFAULT_WIDTH = 360
+_SPEED_COLUMN_DEFAULT_WIDTH = 95
+# UI 状态文件（随程序数据目录，绿色便携，不写注册表）
+_UI_SETTINGS_FILE = "ui.ini"
 
 _COL_FILE = 0
 _COL_STATUS = 1
@@ -183,8 +192,17 @@ class DownloadList(QWidget):
         self._config_manager = config_manager
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
+        self._settings = self._create_settings()
+        self._header_save_timer = QTimer(self)
+        self._header_save_timer.setSingleShot(True)
+        self._header_save_timer.timeout.connect(self._save_header_state)
+        self._header_ready = False
 
         self._setup_ui()
+        self._header_ready = True
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._save_header_state)
 
     # ---- UI 构建 ----
 
@@ -212,27 +230,9 @@ class DownloadList(QWidget):
         self._header = _ActionHeaderView(_COL_ACTIONS, self._table)
         self._table.setHorizontalHeader(self._header)
         # 注意：setHorizontalHeader 会重置列拉伸模式，必须在换表头之后再设置
-        self._table.horizontalHeader().setSectionResizeMode(
-            _COL_FILE, QHeaderView.ResizeMode.Stretch
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            _COL_STATUS, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            _COL_PROGRESS, QHeaderView.ResizeMode.Stretch
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            _COL_SPEED, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            _COL_SIZE, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            _COL_ACTIONS, QHeaderView.ResizeMode.Fixed
-        )
-        self._table.setColumnWidth(_COL_ACTIONS, 264)
+        self._apply_header_layout()
         self._table.horizontalHeader().sectionResized.connect(
-            lambda *_: self._rebalance_action_buttons()
+            self._on_section_resized
         )
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -298,6 +298,81 @@ class DownloadList(QWidget):
             for btn in buttons:
                 btn.setMinimumWidth(btn_w)
                 btn.setMaximumWidth(btn_w)
+
+    # ---- 列宽模式与持久化 ----
+
+    @staticmethod
+    def _create_settings() -> QSettings:
+        """创建指向程序数据目录下 ui.ini 的设置对象（绿色便携，不碰注册表）。"""
+        data_dir = get_app_data_dir()
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            _logger.warning("创建数据目录失败，列宽设置将无法持久化: %s", data_dir)
+        return QSettings(str(data_dir / _UI_SETTINGS_FILE), QSettings.Format.IniFormat)
+
+    def _apply_header_layout(self) -> None:
+        """应用列宽模式：文件名列可手动拖动，其余列按各自策略自适应。"""
+        header = self._table.horizontalHeader()
+        restored = False
+        try:
+            state = self._settings.value(_HEADER_STATE_KEY)
+            if isinstance(state, QByteArray) and not state.isEmpty():
+                restored = header.restoreState(state)
+        except Exception:
+            _logger.exception("读取列宽设置失败，回退默认列宽")
+            restored = False
+
+        # restoreState 可能带回旧的模式，需在其后重新声明
+        header.setSectionResizeMode(
+            _COL_FILE, QHeaderView.ResizeMode.Interactive
+        )
+        header.setSectionResizeMode(
+            _COL_STATUS, QHeaderView.ResizeMode.ResizeToContents
+        )
+        header.setSectionResizeMode(
+            _COL_PROGRESS, QHeaderView.ResizeMode.Stretch
+        )
+        header.setSectionResizeMode(
+            _COL_SPEED, QHeaderView.ResizeMode.Interactive
+        )
+        header.setSectionResizeMode(
+            _COL_SIZE, QHeaderView.ResizeMode.ResizeToContents
+        )
+        header.setSectionResizeMode(
+            _COL_ACTIONS, QHeaderView.ResizeMode.Fixed
+        )
+
+        if not restored:
+            self._table.setColumnWidth(_COL_FILE, _FILE_COLUMN_DEFAULT_WIDTH)
+            self._table.setColumnWidth(_COL_SPEED, _SPEED_COLUMN_DEFAULT_WIDTH)
+        self._table.setColumnWidth(_COL_ACTIONS, 264)
+
+    def _on_section_resized(
+        self, logical_index: int, _old_size: int, _new_size: int
+    ) -> None:
+        self._rebalance_action_buttons()
+        # 只有用户可拖动的列（文件名、速度）变化才需要落盘；其余列随内容自适应，
+        # 频繁保存会给设置存储带来无谓写入
+        if logical_index in (_COL_FILE, _COL_SPEED):
+            self._header_save_timer.start(_HEADER_SAVE_DEBOUNCE_MS)
+
+    def _save_header_state(self) -> None:
+        """保存表头状态（含用户调整后的列宽）到数据目录下的 ui.ini。"""
+        if not self._header_ready:
+            return
+        try:
+            self._settings.setValue(
+                _HEADER_STATE_KEY, self._table.horizontalHeader().saveState()
+            )
+            self._settings.sync()
+        except Exception:
+            _logger.exception("保存列宽设置失败: %s", self._settings.fileName())
+
+    def hideEvent(self, event) -> None:
+        # 切换到其他标签页时立即落盘，避免仅依赖退出信号
+        self._save_header_state()
+        super().hideEvent(event)
 
     def _fill_row(self, row: int, task: dict) -> None:
         task_id = task["id"]

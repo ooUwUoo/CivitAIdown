@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
@@ -36,11 +37,14 @@ from src.services.config_manager import ConfigManager
 from src.services.download_task_repository import DownloadTaskRepository
 from src.services.metadata_repository import ModelRepository
 from src.services.metadata_store import MetadataStore
+from src.workers.api_worker import ApiTask, ApiWorker
+from src.workers.worker_manager import WorkerManager
 
 if TYPE_CHECKING:
     from src.api.schemas import ModelInfo
     from src.download.models import DownloadTaskInfo
     from src.services.download_complete_service import DownloadCompleteService
+    from src.ui.widgets.model_info_panel import ModelInfoPanel
 
 __all__ = ["MainWindow"]
 
@@ -69,6 +73,11 @@ class MainWindow(QMainWindow):
 
         # 懒加载服务
         self._download_complete_service: DownloadCompleteService | None = None
+
+        # 进行中的刷新任务：id(worker) -> (worker, client, panel, source_url)
+        self._refresh_jobs: dict[
+            int, tuple[ApiWorker, CivitAIClient, ModelInfoPanel, str]
+        ] = {}
 
         # 确保目录存在
         from src.core.paths import EnsureAppDirs
@@ -251,8 +260,8 @@ class MainWindow(QMainWindow):
         self._parse_button.clicked.connect(self._on_parse_url)
         self._url_edit.returnPressed.connect(self._on_parse_url)
 
-        # 模型标签列表（最多5个）
-        self._model_tabs: list[tuple[str, QWidget]] = []
+        # 模型标签列表（最多5个）：(model_id, model_name, panel)
+        self._model_tabs: list[tuple[int, str, QWidget]] = []
         self._MAX_MODEL_TABS = 5
 
     def _get_download_manager(self) -> DownloadManager:
@@ -332,17 +341,9 @@ class MainWindow(QMainWindow):
         self._fetch_status_label.setText(self.tr("正在解析 URL..."))
 
         try:
-            parsed = parse_civitai_url(url)
-            _logger.info("URL 解析成功: model_id=%d, version_id=%s", parsed.model_id, parsed.version_id)
-
             self._fetch_status_label.setText(self.tr("正在获取模型信息..."))
 
-            api_key = None
-            if self._config_manager:
-                api_key = self._config_manager.get_api_key()
-
-            with CivitAIClient(api_key=api_key, base_url=parsed.site_url) as client:
-                model_info = client.get_model(parsed.model_id)
+            model_info = self._fetch_model_info(url)
 
             _logger.info(
                 "模型信息获取成功: id=%d, name=%s",
@@ -363,6 +364,22 @@ class MainWindow(QMainWindow):
             self._parse_button.setEnabled(True)
             self._url_edit.setEnabled(True)
             self._progress_bar.setVisible(False)
+
+    def _fetch_model_info(self, url: str) -> ModelInfo:
+        """同步请求 CivitAI 模型详情（解析 URL + 调用 API）。"""
+        parsed = parse_civitai_url(url)
+        _logger.info(
+            "URL 解析成功: model_id=%d, version_id=%s",
+            parsed.model_id,
+            parsed.version_id,
+        )
+
+        api_key = None
+        if self._config_manager:
+            api_key = self._config_manager.get_api_key()
+
+        with CivitAIClient(api_key=api_key, base_url=parsed.site_url) as client:
+            return client.get_model(parsed.model_id)
 
     def _on_url_context_menu(self, pos) -> None:
         """URL 输入框右键菜单。"""
@@ -396,21 +413,20 @@ class MainWindow(QMainWindow):
 
         from src.ui.widgets.model_info_panel import ModelInfoPanel
 
-        # 如果模型标签已存在，直接切换
-        for tab_name, tab_widget in self._model_tabs:
-            if tab_name == model_info.name:
-                idx = self._model_tab_widget.indexOf(tab_widget)
-                if idx >= 0:
-                    self._model_tab_widget.setCurrentIndex(idx)
-                self.set_status(self.tr(f"已加载模型: {model_info.name}"))
+        # 按 model_id 匹配已打开标签：命中则原地刷新，而不是丢弃新数据
+        for model_id, _tab_name, panel in self._model_tabs:
+            if model_id == model_info.id:
+                self._apply_model_to_panel(panel, model_info, source_url)
+                self.show_toast_success(self.tr(f"模型 {model_info.name} 已刷新"))
                 return
 
         # 超过最大标签数，删除最旧的
         while len(self._model_tabs) >= self._MAX_MODEL_TABS:
-            old_name, old_widget = self._model_tabs.pop(0)
+            _, _, old_widget = self._model_tabs.pop(0)
             idx = self._model_tab_widget.indexOf(old_widget)
             if idx >= 0:
                 self._model_tab_widget.removeTab(idx)
+            self._cancel_refresh_for_panel(old_widget)
             old_widget.deleteLater()
 
         # 创建新的模型面板
@@ -421,18 +437,139 @@ class MainWindow(QMainWindow):
         )
         panel.set_model(model_info, source_url)
         panel.download_requested.connect(self._on_download_requested)
+        panel.refresh_requested.connect(
+            partial(self._on_refresh_model_requested, panel)
+        )
 
-        # 截断标签名（防止过长）
-        tab_name = model_info.name
-        if len(tab_name) > 20:
-            tab_name = tab_name[:18] + "..."
-
-        idx = self._model_tab_widget.addTab(panel, tab_name)
-        self._model_tabs.append((model_info.name, panel))
+        idx = self._model_tab_widget.addTab(
+            panel, self._model_tab_title(model_info.name)
+        )
+        self._model_tabs.append((model_info.id, model_info.name, panel))
         self._model_tab_widget.setCurrentIndex(idx)
 
         self.set_status(self.tr(f"已加载模型: {model_info.name}"))
         self.show_toast_success(self.tr(f"模型 {model_info.name} 已加载"))
+
+    @staticmethod
+    def _model_tab_title(name: str) -> str:
+        """截断过长的模型标签名。"""
+        if len(name) > 20:
+            return name[:18] + "..."
+        return name
+
+    def _apply_model_to_panel(
+        self, panel: ModelInfoPanel, model_info: ModelInfo, source_url: str
+    ) -> None:
+        """原地刷新已有模型面板，并切换到该标签。"""
+        old_version_id = panel.current_version_id
+        panel.set_model(model_info, source_url)
+
+        for position, (model_id, _name, widget) in enumerate(self._model_tabs):
+            if widget is panel:
+                self._model_tabs[position] = (model_id, model_info.name, widget)
+                break
+
+        idx = self._model_tab_widget.indexOf(panel)
+        if idx >= 0:
+            self._model_tab_widget.setTabText(
+                idx, self._model_tab_title(model_info.name)
+            )
+            self._model_tab_widget.setCurrentIndex(idx)
+
+        if old_version_id is not None and not any(
+            version.id == old_version_id for version in model_info.versions
+        ):
+            self.show_toast_warning(self.tr("原版本已不存在，已切换到最新版本"))
+        self.set_status(self.tr(f"已加载模型: {model_info.name}"))
+
+    def _is_model_panel_open(self, panel: ModelInfoPanel) -> bool:
+        """判断面板是否仍存在于标签栏（防止关闭后回调访问已销毁控件）。"""
+        try:
+            return self._model_tab_widget.indexOf(panel) >= 0
+        except RuntimeError:
+            return False
+
+    def _cancel_refresh_for_panel(self, panel: ModelInfoPanel) -> None:
+        """标签关闭/淘汰时请求取消刷新；client 仍由完成回调统一关闭。"""
+        for worker, _client, job_panel, _source_url in list(
+            self._refresh_jobs.values()
+        ):
+            if job_panel is panel:
+                worker.cancel()
+
+    def _on_refresh_model_requested(self, panel: ModelInfoPanel) -> None:
+        """刷新按钮：异步重新请求该模型的最新数据。"""
+        model_id = panel.model_id
+        if model_id is None:
+            return
+        for _worker, _client, job_panel, _source_url in self._refresh_jobs.values():
+            if job_panel is panel:
+                return  # 该面板已有刷新在进行
+
+        source_url = panel.source_url or f"https://civitai.com/models/{model_id}"
+        try:
+            parsed = parse_civitai_url(source_url)
+        except UrlParseError as e:
+            _logger.warning("刷新失败，URL 解析错误: %s", e)
+            self.show_toast_error(self.tr(f"刷新失败: {e}"))
+            return
+
+        api_key = self._config_manager.get_api_key() if self._config_manager else None
+        client = CivitAIClient(api_key=api_key, base_url=parsed.site_url)
+        worker = ApiWorker(client, ApiTask.GET_MODEL, model_id=parsed.model_id)
+
+        self._refresh_jobs[id(worker)] = (worker, client, panel, source_url)
+        worker.finished.connect(self._on_refresh_finished)
+        worker.error.connect(self._on_refresh_error)
+
+        panel.set_refreshing(True)
+        self.set_status(self.tr("正在刷新模型信息..."))
+        WorkerManager.instance().submit(worker)
+
+    def _on_refresh_finished(self, result: object) -> None:
+        """刷新 Worker 完成回调：关闭 client 并原地更新面板。
+
+        通过绑定方法连接，槽在主线程执行；用 sender() 取回对应 Worker。
+        """
+        worker = self.sender()
+        job = self._refresh_jobs.pop(id(worker), None) if worker is not None else None
+        if job is None:
+            return
+        _worker, client, panel, source_url = job
+        client.close()
+
+        try:
+            panel.set_refreshing(False)
+        except RuntimeError:
+            return
+
+        if not isinstance(result, ModelInfo) or not self._is_model_panel_open(panel):
+            return
+
+        try:
+            self._apply_model_to_panel(panel, result, source_url)
+        except RuntimeError:
+            return
+        self.show_toast_success(self.tr(f"模型 {result.name} 已刷新"))
+
+    def _on_refresh_error(self, message: str) -> None:
+        """刷新 Worker 失败回调：关闭 client 并提示错误（主线程执行）。"""
+        worker = self.sender()
+        job = self._refresh_jobs.pop(id(worker), None) if worker is not None else None
+        if job is None:
+            return
+        _worker, client, panel, _source_url = job
+        client.close()
+
+        try:
+            panel.set_refreshing(False)
+        except RuntimeError:
+            return
+
+        _logger.warning("刷新模型信息失败: %s", message)
+        if self._is_model_panel_open(panel):
+            self.show_toast_error(self.tr(f"刷新失败: {message}"))
+            self.set_status(self.tr("刷新失败"))
 
     def _on_model_tab_close(self, index: int) -> None:
         """模型标签关闭处理。"""
@@ -444,8 +581,11 @@ class MainWindow(QMainWindow):
 
         # 从列表中移除
         self._model_tabs = [
-            (name, w) for name, w in self._model_tabs if w is not widget
+            (model_id, name, w)
+            for model_id, name, w in self._model_tabs
+            if w is not widget
         ]
+        self._cancel_refresh_for_panel(widget)
         widget.deleteLater()
 
     def _on_download_requested(self, files: list) -> None:
@@ -475,6 +615,24 @@ class MainWindow(QMainWindow):
         self._db_label.setText(message)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        """窗口关闭事件处理。"""
+        """窗口关闭事件处理：取消刷新任务并等待后台线程有界退出。"""
         _logger.info("主窗口关闭")
+
+        jobs = list(self._refresh_jobs.values())
+        self._refresh_jobs.clear()
+        for worker, _client, _panel, _source_url in jobs:
+            try:
+                worker.cancel()
+            except RuntimeError:
+                pass
+
+        # 有界等待后台线程退出，避免 "QThread: Destroyed while thread is still running"
+        WorkerManager.instance().shutdown(timeout_ms=2000)
+
+        for _worker, client, _panel, _source_url in jobs:
+            try:
+                client.close()
+            except Exception:
+                pass
+
         super().closeEvent(event)

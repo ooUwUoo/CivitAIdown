@@ -35,15 +35,23 @@ class SupplementWorker(BaseWorker):
         task: DownloadTaskInfo,
         supplement_callback: Callable[[DownloadTaskInfo], Any],
         parent=None,
+        *,
+        label: str = "补充生成",
     ) -> None:
         super().__init__(parent)
         self._task = task
         self._supplement_callback = supplement_callback
+        self._label = label
+
+    @property
+    def task_id(self) -> int:
+        """关联的任务 ID（主线程根据 error 信号定位任务）。"""
+        return self._task.task_id
 
     def do_work(self) -> None:
         """在后台线程执行补充生成。"""
         task_id = self._task.task_id
-        _logger.info("后台补充生成开始 task_id=%d", task_id)
+        _logger.info("后台%s开始 task_id=%d", self._label, task_id)
 
         try:
             if self._supplement_callback is not None:
@@ -52,8 +60,8 @@ class SupplementWorker(BaseWorker):
                 success = False
 
             self.result = {"success": success, "task_id": task_id}
-            _logger.info("后台补充生成完成 task_id=%d success=%s", task_id, success)
+            _logger.info("后台%s完成 task_id=%d success=%s", self._label, task_id, success)
         except Exception:
-            _logger.exception("后台补充生成失败 task_id=%d", task_id)
+            _logger.exception("后台%s失败 task_id=%d", self._label, task_id)
             # 补充失败不影响主下载任务，仍视为完成（模型文件已存在）
             self.result = {"success": False, "task_id": task_id}

@@ -20,10 +20,51 @@ from unittest.mock import MagicMock
 import pytest
 from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QStatusBar, QToolBar
 
+from src.api.schemas import FileInfo, ModelInfo, VersionInfo
 from src.app import _should_skip_wizard, create_app
 from src.config import Settings
 from src.services.config_manager import ConfigManager
 from src.ui.main_window import MainWindow
+
+
+def _refresh_test_model(*, name: str, with_new_version: bool = False) -> ModelInfo:
+    """构造用于验证按 model_id 原地刷新的模型。"""
+    versions = [
+        VersionInfo(
+            id=1,
+            model_id=777,
+            name="v1",
+            files=[
+                FileInfo(
+                    id=11,
+                    name="model_v1.safetensors",
+                    size_kb=100,
+                    type="Model",
+                    primary=True,
+                    download_url="https://civitai.com/api/download/models/1",
+                )
+            ],
+        )
+    ]
+    if with_new_version:
+        versions.append(
+            VersionInfo(
+                id=2,
+                model_id=777,
+                name="v2",
+                files=[
+                    FileInfo(
+                        id=22,
+                        name="model_v2.safetensors",
+                        size_kb=200,
+                        type="Model",
+                        primary=True,
+                        download_url="https://civitai.com/api/download/models/2",
+                    )
+                ],
+            )
+        )
+    return ModelInfo(id=777, name=name, type="LORA", versions=versions)
 
 
 @pytest.fixture
@@ -222,6 +263,33 @@ class TestMainWindow:
         window = MainWindow()
         qtbot.addWidget(window)
         window.close()
+
+    def test_reparse_existing_model_refreshes_in_place(self, qtbot, monkeypatch):
+        """再次解析同一 model_id 时原地刷新已打开标签，不新建重复标签。"""
+        window = MainWindow()
+        qtbot.addWidget(window)
+        monkeypatch.setattr(window, "_get_download_manager", lambda: MagicMock())
+        monkeypatch.setattr(window, "_get_model_repository", lambda: MagicMock())
+        monkeypatch.setattr(window, "_get_config_manager", lambda: None)
+        monkeypatch.setattr(window, "show_toast_success", lambda *_: None)
+        monkeypatch.setattr(window, "show_toast_warning", lambda *_: None)
+
+        window._on_model_fetched(
+            _refresh_test_model(name="Model A"),
+            "https://civitai.com/models/777",
+        )
+        assert window._model_tab_widget.count() == 2  # 添加页 + 模型页
+        panel = window._model_tabs[0][2]
+
+        updated = _refresh_test_model(name="Model A Renamed", with_new_version=True)
+        window._on_model_fetched(updated, "https://civitai.red/models/777")
+
+        assert window._model_tab_widget.count() == 2
+        assert window._model_tabs[0][0] == 777
+        assert window._model_tabs[0][1] == "Model A Renamed"
+        assert panel.model_info is updated
+        assert {v.id for v in panel.model_info.versions} == {1, 2}
+        assert window._model_tab_widget.tabText(1) == "Model A Renamed"
 
 
 class TestAppIntegration:

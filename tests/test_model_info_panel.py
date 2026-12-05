@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QFileDialog, QTabWidget
 
 from src.api.schemas import CreatorInfo, FileInfo, ModelInfo, VersionInfo
@@ -690,4 +691,60 @@ class TestModelInfoPanelExistingFileSkip:
         assert [t["file_name"] for t in manager.added] == [
             "zimage_masterpieces_v3.2.safetensors"
         ]
+
+
+class TestModelInfoPanelRefresh:
+    """刷新按钮与刷新时版本保持测试。"""
+
+    def test_refresh_button_enabled_and_emits_signal(self, qt_app):
+        """设置模型后刷新按钮可用，点击发出刷新信号。"""
+        panel = ModelInfoPanel()
+        assert panel._refresh_button.isEnabled() is False
+
+        panel.set_model(
+            _single_version_model(), "https://civitai.com/models/929497"
+        )
+        assert panel._refresh_button.isEnabled() is True
+        assert panel.model_id == 929497
+        assert panel.source_url == "https://civitai.com/models/929497"
+
+        spy = QSignalSpy(panel.refresh_requested)
+        panel._refresh_button.click()
+        assert spy.count() == 1
+
+    def test_set_refreshing_toggles_button(self, qt_app):
+        """刷新中禁用按钮并改文字，结束后恢复。"""
+        panel = ModelInfoPanel()
+        panel.set_model(_single_version_model())
+
+        panel.set_refreshing(True)
+        assert panel._refresh_button.isEnabled() is False
+        assert panel._refresh_button.text() == "刷新中..."
+
+        panel.set_refreshing(False)
+        assert panel._refresh_button.isEnabled() is True
+        assert panel._refresh_button.text() == "刷新"
+
+    def test_refresh_preserves_selected_version(self, qt_app):
+        """重新 set_model 时保留仍然存在的原版本。"""
+        panel = ModelInfoPanel()
+        panel.set_model(_multi_version_model())
+        panel._version_combo.setCurrentIndex(1)
+        assert panel.current_version_id == 200
+
+        panel.set_model(_multi_version_model())
+        assert panel.current_version_id == 200
+
+    def test_refresh_falls_back_when_version_removed(self, qt_app):
+        """原版本被删除时回退到第一个版本。"""
+        panel = ModelInfoPanel()
+        panel.set_model(_multi_version_model())
+        panel._version_combo.setCurrentIndex(1)
+        assert panel.current_version_id == 200
+
+        updated = _multi_version_model()
+        updated.versions = [updated.versions[0]]
+        panel.set_model(updated)
+
+        assert panel.current_version_id == 100
 

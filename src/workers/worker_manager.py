@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QObject, QThread
 
 from src.core.logger import get_logger
@@ -37,6 +39,8 @@ class WorkerManager(QObject):
         super().__init__(parent)
         # worker_id -> (worker, thread)
         self._workers: dict[int, tuple[BaseWorker, QThread]] = {}
+        # 已完成 Worker 但线程尚未真正退出的线程，保活到 thread.finished
+        self._retiring_threads: set[QThread] = set()
         self._next_id = 0
 
     @classmethod
@@ -54,10 +58,9 @@ class WorkerManager(QObject):
         调用方应确保 Qt 事件循环已处理完线程退出信号。
         """
         if cls._instance is not None:
-            cls._instance.cancel_all()
-            # 清空映射但不 deleteLater thread（由 thread.finished 信号处理）
-            count = len(cls._instance._workers)
-            cls._instance._workers.clear()
+            count = cls._instance.active_count()
+            # 有界等待，确保线程真正退出后再丢弃管理器实例
+            cls._instance.shutdown(timeout_ms=3000)
             _logger.info("WorkerManager 重置（%d 个 Worker 已请求取消）", count)
         cls._instance = None
 
@@ -82,7 +85,8 @@ class WorkerManager(QObject):
         worker.finished.connect(self._on_worker_finished)
         # finished 后停止线程（thread.quit 通过 finished 信号触发）
         worker.finished.connect(thread.quit)
-        # 线程真正退出后再 deleteLater，避免竞态崩溃
+        # 先从 retiring 集合移除（保活到线程真正退出），再 deleteLater
+        thread.finished.connect(self._on_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
         # 存储
@@ -144,9 +148,9 @@ class WorkerManager(QObject):
     def _on_worker_finished(self) -> None:
         """Worker 完成时的清理回调。
 
-        从映射中移除 Worker，并阻塞等待线程退出。
-        注意：此方法在主线程执行（信号队列连接），thread.wait() 会阻塞主线程
-        直到线程退出。由于 worker.do_work() 已完成，线程会很快退出。
+        主线程执行。只请求线程退出，不做阻塞等待；线程对象放入
+        `_retiring_threads` 保活，直到 thread.finished 触发后再移除，
+        避免 QThread 在仍运行时被 GC 导致进程崩溃。
         """
         sender = self.sender()
         if sender is None:
@@ -166,11 +170,57 @@ class WorkerManager(QObject):
         self._workers.pop(target_id, None)
         _logger.info("Worker #%d 完成，已从活跃列表移除", target_id)
 
-        # 阻塞等待线程退出，避免 thread 被 GC 时仍 running
-        if target_thread is not None and target_thread.isRunning():
-            target_thread.quit()
-            target_thread.wait(3000)
+        if target_thread is not None:
+            self._retiring_threads.add(target_thread)
+            if target_thread.isRunning():
+                target_thread.quit()
         # deleteLater 由 thread.finished 信号触发（见 submit()）
+
+    def _on_thread_finished(self) -> None:
+        """线程真正退出后从 retiring 集合移除（不阻塞）。"""
+        sender = self.sender()
+        if sender is not None:
+            self._retiring_threads.discard(sender)
+
+    def shutdown(self, timeout_ms: int = 2000) -> None:
+        """取消并等待所有 Worker 线程退出（有界阻塞，用于应用退出前）。
+
+        对每个线程先 quit()，在总超时内等待；仍未退出的线程 terminate()
+        后短暂等待，确保不会在 Python 侧销毁仍在运行的 QThread。
+        """
+        self.cancel_all()
+
+        threads: list[QThread] = [t for _, t in self._workers.values()]
+        threads.extend(self._retiring_threads)
+
+        seen: set[int] = set()
+        unique_threads: list[QThread] = []
+        for thread in threads:
+            if id(thread) in seen:
+                continue
+            seen.add(id(thread))
+            unique_threads.append(thread)
+
+        for thread in unique_threads:
+            if thread.isRunning():
+                thread.quit()
+
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        for thread in unique_threads:
+            if not thread.isRunning():
+                continue
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0 and thread.wait(remaining_ms):
+                continue
+            if thread.isRunning():
+                _logger.warning("Worker 线程未在 %dms 内退出，强制终止", timeout_ms)
+                thread.terminate()
+                thread.wait(500)
+
+        count = len(self._workers)
+        self._workers.clear()
+        self._retiring_threads.clear()
+        _logger.info("WorkerManager 已关闭（%d 个 Worker）", count)
 
     def cleanup(self) -> None:
         """清理所有 Worker 与线程（用于应用退出前）。

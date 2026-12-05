@@ -656,7 +656,7 @@ class DownloadManager(QObject):
             _logger.exception("更新进度到数据库失败 task_id=%d", task_id)
 
     def _on_completed(self, task_id: int) -> None:
-        """完成信号处理：更新数据库、保存 local_models、生成资料包、清理。"""
+        """完成信号处理：更新数据库、保存 local_models、后台生成资料包。"""
         task = self._tasks.get(task_id)
 
         if task and task.status == DownloadTaskStatus.CANCELLED:
@@ -678,12 +678,13 @@ class DownloadManager(QObject):
             except Exception:
                 _logger.exception("保存 local_models 失败 task_id=%d", task_id)
 
-        # 触发完成回调（生成资料包：metadata + images + html）
+        # 资料包生成（metadata + images + html）耗时较长（网络 + IO），
+        # 放到后台 Worker 执行，完成后由 _on_supplement_finished 回主线程收尾。
         if task and self._completion_callback is not None:
-            try:
-                self._completion_callback(task)
-            except Exception:
-                _logger.exception("完成回调执行失败 task_id=%d", task_id)
+            self._workers.pop(task_id, None)
+            self._submit_supplement_worker(task, label="资料包生成")
+            _logger.info("下载任务完成，资料包后台生成中 id=%d", task_id)
+            return
 
         self._cleanup_task(task_id)
         _logger.info("下载任务完成 id=%d", task_id)
@@ -812,7 +813,9 @@ class DownloadManager(QObject):
     # 内部工具
     # ============================================================
 
-    def _submit_supplement_worker(self, task: DownloadTaskInfo) -> None:
+    def _submit_supplement_worker(
+        self, task: DownloadTaskInfo, *, label: str = "补充生成"
+    ) -> None:
         """提交后台补充生成任务。
 
         使用 SupplementWorker 在后台线程调用 completion_callback（生成资料包），
@@ -821,38 +824,54 @@ class DownloadManager(QObject):
         worker = SupplementWorker(
             task,
             supplement_callback=self._completion_callback,
+            label=label,
         )
         worker.finished.connect(self._on_supplement_finished)
-        worker.error.connect(lambda msg: self._on_supplement_finished({"success": False, "task_id": task.task_id, "error": msg}))
+        worker.error.connect(self._on_supplement_error)
 
         # 记录到活跃列表，便于追踪
         self._tasks[task.task_id] = task
 
         # 提交到 WorkerManager
         self._worker_mgr.submit(worker)
-        _logger.info("补充生成 Worker 已提交 task_id=%d", task.task_id)
+        _logger.info("%s Worker 已提交 task_id=%d", label, task.task_id)
+
+    def _on_supplement_error(self, message: str) -> None:
+        """补充/资料包生成失败（主线程执行）：按失败结果收尾。"""
+        sender = self.sender()
+        task_id = getattr(sender, "task_id", None)
+        if task_id is None:
+            return
+        _logger.warning("%s失败 task_id=%s error=%s", "后台生成", task_id, message)
+        self._on_supplement_finished({"success": False, "task_id": task_id})
 
     def _on_supplement_finished(self, result: dict) -> None:
-        """补充生成完成后的回调。"""
+        """补充/资料包生成完成后的回调（主线程执行）。"""
         task_id = result.get("task_id")
+        if not isinstance(task_id, int):
+            return
         success = result.get("success", False)
 
         task = self._tasks.get(task_id)
-        if task is not None:
-            task.status = DownloadTaskStatus.COMPLETED
+        if task is None:
+            # 任务已被取消或清理，避免把终态覆盖回 completed
+            _logger.debug("任务 %d 已不在活跃列表，忽略后台完成回调", task_id)
+            return
+
+        task.status = DownloadTaskStatus.COMPLETED
 
         try:
             self._repo.update_status(task_id, DownloadTaskStatus.COMPLETED)
             # 模型文件本就在本地，仅补充了资料包，进度标记为满，
             # 避免下载列表显示"已完成 0%"
-            if task is not None and task.total_bytes:
+            if task.total_bytes:
                 task.downloaded_bytes = task.total_bytes
                 self._repo.update_progress(
                     task_id, downloaded_bytes=task.total_bytes
                 )
-            _logger.info("补充生成任务完成 task_id=%d success=%s", task_id, success)
+            _logger.info("后台生成任务完成 task_id=%d success=%s", task_id, success)
         except Exception:
-            _logger.exception("更新补充生成完成状态失败 task_id=%d", task_id)
+            _logger.exception("更新后台生成完成状态失败 task_id=%d", task_id)
 
         self._cleanup_task(task_id)
 

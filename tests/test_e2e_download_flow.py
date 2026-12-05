@@ -98,7 +98,7 @@ class TestE2EDownloadCompleteFlow:
     """端到端：下载完成 → 资料包自动生成。"""
 
     def test_full_flow_generates_all_artifacts(
-        self, qt_app, store, model_repo, download_repo, downloads_dir
+        self, qt_app, qtbot, store, model_repo, download_repo, downloads_dir
     ):
         """模拟完整下载完成流程，验证三个产物全部生成（不含 README.md）。"""
         from unittest.mock import MagicMock, patch
@@ -161,9 +161,15 @@ class TestE2EDownloadCompleteFlow:
             )
 
             # 6. 模拟 DownloadWorker 发出 completed 信号
-            #    DownloadManager._on_completed 会调用 completion_callback
+            #    DownloadManager._on_completed 会把资料包生成交给后台 Worker
             mgr._tasks[task_id] = task
             mgr._on_completed(task_id)
+
+            # 等待后台资料包生成完成（任务从活跃列表移除）
+            qtbot.waitUntil(
+                lambda: mgr.get_active_count() == 0,
+                timeout=10000,
+            )
 
         # 7. 验证三个产物（不含 README.md）
         meta_files = list(model_dir.glob("*.metadata.json"))
@@ -183,7 +189,7 @@ class TestE2EDownloadCompleteFlow:
         assert meta["civitai"]["id"] == 501240
 
     def test_completion_callback_is_called(
-        self, qt_app, store, model_repo, download_repo, downloads_dir
+        self, qt_app, qtbot, store, model_repo, download_repo, downloads_dir
     ):
         """验证 DownloadManager 一定会调用 completion_callback。"""
         callback_called = False
@@ -229,6 +235,7 @@ class TestE2EDownloadCompleteFlow:
         mgr._tasks[task_id] = task
         mgr._on_completed(task_id)
 
+        qtbot.waitUntil(lambda: callback_called, timeout=5000)
         assert callback_called, "completion_callback 未被调用"
         assert received_task is not None
         assert received_task.task_id == task_id
@@ -248,7 +255,7 @@ class TestE2EDownloadCompleteFlow:
         # 不崩溃即通过
 
     def test_artifacts_in_correct_directory(
-        self, qt_app, store, model_repo, download_repo, downloads_dir
+        self, qt_app, qtbot, store, model_repo, download_repo, downloads_dir
     ):
         """验证产物生成在模型子目录中，而非 downloads 根目录。"""
         from unittest.mock import MagicMock, patch
@@ -303,6 +310,12 @@ class TestE2EDownloadCompleteFlow:
 
             mgr._tasks[task_id] = task
             mgr._on_completed(task_id)
+
+            # 等待后台资料包生成完成（任务从活跃列表移除）
+            qtbot.waitUntil(
+                lambda: mgr.get_active_count() == 0,
+                timeout=10000,
+            )
 
         # 产物在子目录，不在根目录
         assert len(list(downloads_dir.glob("*.metadata.json"))) == 0
